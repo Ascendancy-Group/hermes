@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import sqlite3
+import stat
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -29,9 +30,16 @@ _MAX_TOTAL_UNREFERENCED_EVENTS = 10_000
 _AD_HOC_SCRIPT_NAME_PREFIXES = ("hermes-verify-", "hermes-ad-hoc-")
 _VERIFY_SCHEMA_VERSION = 2
 # A workspace revision is only taken when git answers quickly and the changed/untracked bytes it has
-# to hash stay small; otherwise freshness falls back to edit-time ordering.
+# to hash stay small (checked from each file's size before it is read). Without one, a row recorded
+# with a revision is stale and a row recorded without one keeps edit-time ordering.
 _REVISION_TIMEOUT_S = 5.0
 _MAX_REVISION_CONTENT_BYTES = 32 * 1024 * 1024
+_REVISION_READ_CHUNK = 1024 * 1024
+# Submodules and embedded clones are hashed as their own workspaces, this many levels deep.
+_MAX_REVISION_DEPTH = 4
+# ``changed_paths`` is a display list bounded to this many entries; ``uncovered_edit`` records
+# that an edit's path is not in it, so the list never has to prove its own completeness.
+_MAX_CHANGED_PATHS = 200
 # Latest verify-command run per (session, root) whose own exit status the shell hid, with the
 # time it ran. Read by the stop nudge in this same process, so it stays in memory; bounded for
 # long-lived gateways.
@@ -92,6 +100,7 @@ _SCHEMA_DDL = (
             last_event_id INTEGER,
             last_edit_at TEXT,
             changed_paths_json TEXT NOT NULL DEFAULT '[]',
+            uncovered_edit INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (session_id, root)
         )
         """,
@@ -157,11 +166,16 @@ def _transaction():
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     for ddl in _SCHEMA_DDL:
         conn.execute(ddl)
+    from hermes_cli.sqlite_util import add_column_if_missing
+
     columns = {row[1] for row in conn.execute("PRAGMA table_info(verification_events)")}
     if "revision" not in columns:
-        from hermes_cli.sqlite_util import add_column_if_missing
-
         add_column_if_missing(conn, "verification_events", "revision", "revision TEXT")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(verification_state)")}
+    if "uncovered_edit" not in columns:
+        # Edits pending from older writers never meet a revision row: recording one resets the
+        # state it is judged against (the session's own, or every session's for ``hermes verify``).
+        add_column_if_missing(conn, "verification_state", "uncovered_edit", "uncovered_edit INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
         (str(_VERIFY_SCHEMA_VERSION),),
@@ -555,11 +569,13 @@ def _root_for(facts: dict[str, Any] | None, cwd: str | Path | None) -> str:
     return str((facts or {}).get("root") or Path(cwd or ".").resolve())
 
 
-def _load_changed_paths(raw: Any) -> list[Any]:
+def _parse_changed_paths(raw: Any) -> Optional[list[str]]:
+    """The stored ``changed_paths`` list, or ``None`` when it is unreadable."""
     try:
-        return json.loads(raw or "[]")
+        paths = json.loads(raw or "[]")
     except (TypeError, ValueError):
-        return []
+        return None
+    return paths if isinstance(paths, list) and all(isinstance(p, str) for p in paths) else None
 
 
 def _status_record_paths(records: list[bytes]) -> list[tuple[bytes, bytes]]:
@@ -582,29 +598,53 @@ def _status_record_paths(records: list[bytes]) -> list[tuple[bytes, bytes]]:
     return out
 
 
-def _hash_worktree_path(digest: Any, path: Path) -> int:
-    """Fold one path's current bytes (or link target) into ``digest``; returns bytes read."""
+def _hash_worktree_path(digest: Any, path: Path, budget: list[int]) -> bool:
+    """Fold one path's current bytes (or link target, or absence) into ``digest``, charging
+    ``budget[0]``. False when the content cannot be identified: unreadable, or more bytes than the
+    budget left, decided from the open file's size before reading and enforced while reading in
+    bounded chunks (the file may grow)."""
     try:
         if path.is_symlink():
             digest.update(b"L" + os.fsencode(os.readlink(path)))
-            return 0
-        if not path.is_file():
+            return True
+        try:
+            # Non-blocking so a FIFO swapped in after ``git status`` cannot hang the open.
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        except FileNotFoundError:
             digest.update(b"-")
-            return 0
-        data = path.read_bytes()
+            return True
+        with os.fdopen(fd, "rb", buffering=0) as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                digest.update(b"-")
+                return True
+            if info.st_size > budget[0]:
+                return False
+            content, size = hashlib.sha256(), 0
+            while chunk := fh.read(min(_REVISION_READ_CHUNK, budget[0] - size + 1)):
+                size += len(chunk)
+                if size > budget[0]:
+                    return False
+                content.update(chunk)
     except OSError:
-        digest.update(b"!")
-        return 0
-    digest.update(b"F%d:" % len(data) + data)
-    return len(data)
+        return False
+    budget[0] -= size
+    digest.update(b"F%d:" % size + content.digest())
+    return True
 
 
 def workspace_revision(root: str | Path) -> Optional[str]:
     """Content identity of a git workspace: ``HEAD``'s tree plus the current bytes of every path git
-    reports as changed or untracked (ignored paths excluded). Two equal revisions mean the
-    tracked and untracked inputs a check read are byte-identical. ``None`` outside git, when
-    git refuses or times out, or when the changed bytes exceed the bound: the caller then
-    falls back to edit-time ordering."""
+    reports as changed or untracked (ignored paths excluded), with submodules and embedded
+    repositories hashed the same way. Two equal revisions mean the tracked and untracked inputs a
+    check read are byte-identical. ``None`` when that cannot be established: outside git, when git
+    refuses or times out, when a changed file is unreadable, or when the changed bytes exceed the
+    bound."""
+    revision = _workspace_digest(Path(root), [_MAX_REVISION_CONTENT_BYTES], depth=0)
+    return None if revision is None else "git:" + revision
+
+
+def _workspace_digest(root: Path, budget: list[int], *, depth: int) -> Optional[str]:
     from hermes_cli._subprocess_compat import bounded_probe_run, workspace_git
 
     guarded = workspace_git(root)
@@ -623,22 +663,34 @@ def workspace_revision(root: str | Path) -> Optional[str]:
             or head.returncode not in (0, 1) or status.returncode != 0):
         return None
     toplevel = Path(os.fsdecode(top.stdout.rstrip(b"\n")))  # porcelain paths are relative to it
+    if depth and toplevel.resolve() != root.resolve():
+        return None  # a nested path that is not its own repository's top level
     digest = hashlib.sha256(b"head:" + head.stdout.strip() + b"\0")
-    total = 0
     for record, rel in _status_record_paths([r for r in status.stdout.split(b"\0") if r]):
         digest.update(b"rec:" + record + b"\0")
-        total += _hash_worktree_path(digest, toplevel / os.fsdecode(rel))
-        if total > _MAX_REVISION_CONTENT_BYTES:
+        path = toplevel / os.fsdecode(rel)
+        if path.is_dir() and not path.is_symlink():
+            # A submodule or embedded clone: git reports only its directory, so hash its own
+            # HEAD tree and changed bytes instead of trusting the superproject's flags.
+            nested = _workspace_digest(path, budget, depth=depth + 1) if depth < _MAX_REVISION_DEPTH else None
+            if nested is None:
+                return None
+            digest.update(b"D" + nested.encode())
+        elif not _hash_worktree_path(digest, path, budget):
             return None
-    return "git:" + digest.hexdigest()
+    return digest.hexdigest()
 
 
-def _revision_covers_paths(root: str, paths: list[Any]) -> bool:
+def _revision_covers_paths(root: str, paths: Optional[list[str]]) -> bool:
     """Whether every recorded edit is part of what :func:`workspace_revision` hashes: under
     ``root`` and not git-ignored (an edited ``.env`` or ignored config is an input the
-    revision cannot see, so it must keep evidence stale)."""
+    revision cannot see, so it must keep evidence stale). ``paths`` is ``None`` when the edits
+    are not all known (an edit without a path, a list truncated or unreadable); an empty list
+    for a recorded edit is equally unknown. Either keeps the evidence stale."""
     from hermes_cli._subprocess_compat import bounded_probe_run, workspace_git
 
+    if not paths:
+        return False
     rels: list[str] = []
     for raw in paths:
         try:
@@ -646,8 +698,6 @@ def _revision_covers_paths(root: str, paths: list[Any]) -> bool:
         except (OSError, ValueError):
             return False
         rels.append(str(rel))
-    if not rels:
-        return True
     guarded = workspace_git(root)
     if guarded is None:
         return False
@@ -792,12 +842,13 @@ def _insert_evidence(evidence: VerificationEvidence) -> dict[str, Any]:
         event_id = int(cur.lastrowid)
         conn.execute(
             "INSERT INTO verification_state("
-            " session_id, root, last_event_id, last_edit_at, changed_paths_json"
-            ") VALUES (?, ?, ?, NULL, '[]')"
+            " session_id, root, last_event_id, last_edit_at, changed_paths_json, uncovered_edit"
+            ") VALUES (?, ?, ?, NULL, '[]', 0)"
             " ON CONFLICT(session_id, root) DO UPDATE SET"
             " last_event_id = excluded.last_event_id,"
             " last_edit_at = NULL,"
-            " changed_paths_json = '[]'",
+            " changed_paths_json = '[]',"
+            " uncovered_edit = 0",
             (e.session_id, e.root, event_id),
         )
         # A full passing ``hermes verify`` proves the workspace. Partial or
@@ -805,7 +856,7 @@ def _insert_evidence(evidence: VerificationEvidence) -> dict[str, Any]:
         if e.kind == "verify" and e.status == "passed" and e.scope == "full":
             conn.execute(
                 "UPDATE verification_state"
-                " SET last_event_id = ?, last_edit_at = NULL, changed_paths_json = '[]'"
+                " SET last_event_id = ?, last_edit_at = NULL, changed_paths_json = '[]', uncovered_edit = 0"
                 " WHERE root = ? AND session_id != ?",
                 (event_id, e.root, e.session_id),
             )
@@ -835,17 +886,21 @@ def mark_workspace_edited(
             "SELECT changed_paths_json FROM verification_state WHERE session_id = ? AND root = ?",
             (sid, root),
         ).fetchone()
-        # Merge with what was already recorded, bounded to the last 200 paths.
-        existing = _load_changed_paths(row["changed_paths_json"]) if row is not None else []
-        merged = sorted(set(existing) | set(changed_paths))[-200:]
+        # Merge with what was already recorded, bounded to the last _MAX_CHANGED_PATHS paths.
+        existing = _parse_changed_paths(row["changed_paths_json"]) if row is not None else []
+        union = set(existing or ()) | set(changed_paths)
+        merged = sorted(union)[-_MAX_CHANGED_PATHS:]
+        # Sticky until the next recorded check: this edit or an earlier one is missing from the list.
+        uncovered = not changed_paths or existing is None or len(union) > len(merged)
         conn.execute(
             "INSERT INTO verification_state("
-            " session_id, root, last_event_id, last_edit_at, changed_paths_json"
-            ") VALUES (?, ?, NULL, ?, ?)"
+            " session_id, root, last_event_id, last_edit_at, changed_paths_json, uncovered_edit"
+            ") VALUES (?, ?, NULL, ?, ?, ?)"
             " ON CONFLICT(session_id, root) DO UPDATE SET"
             " last_edit_at = excluded.last_edit_at,"
-            " changed_paths_json = excluded.changed_paths_json",
-            (sid, root, edited_at, json.dumps(merged)),
+            " changed_paths_json = excluded.changed_paths_json,"
+            " uncovered_edit = MAX(uncovered_edit, excluded.uncovered_edit)",
+            (sid, root, edited_at, json.dumps(merged), int(uncovered)),
         )
         conn.commit()
 
@@ -871,13 +926,17 @@ class _Freshness:
     Rows carrying a :func:`workspace_revision` are judged by content: a different revision is
     stale even when no file tool recorded an edit (``sed -i``, ``git checkout``, another
     process), and the same revision is fresh even after recorded edits, provided every edited
-    path is one the revision hashes (rewriting identical bytes, or editing and reverting, needs
-    no second run). Rows without one (non-git workspaces, older rows, git unavailable) keep the
-    edit-time rule: evidence older than the latest recorded edit is stale. The current revision
-    and the coverage probe run at most once, and only when a row can use them."""
+    path is known and one the revision hashes (rewriting identical bytes, or editing and
+    reverting, needs no second run). When the current content cannot be identified such a row is
+    stale: nothing shows the bytes are still the ones it checked. Rows without a revision
+    (non-git workspaces, older rows, content unidentifiable when recorded) keep the edit-time
+    rule: evidence older than the latest recorded edit is stale. The current revision and the
+    coverage probe run at most once, and only when a row can use them.
 
-    def __init__(self, root: str, last_edit_at: str | None, changed_paths: list[Any]):
-        self._root, self._last_edit_at, self._changed_paths = root, last_edit_at, changed_paths
+    ``edited_paths`` is ``None`` when the recorded edits are not all listed."""
+
+    def __init__(self, root: str, last_edit_at: str | None, edited_paths: Optional[list[str]]):
+        self._root, self._last_edit_at, self._changed_paths = root, last_edit_at, edited_paths
         self._current: tuple[Optional[str]] | None = None
         self._covers: bool | None = None
 
@@ -893,8 +952,10 @@ class _Freshness:
 
     def fresh(self, event: sqlite3.Row) -> bool:
         edited_after = bool(self._last_edit_at and self._last_edit_at > event["created_at"])
-        if event["revision"] and self.current():
-            return event["revision"] == self.current() and (not edited_after or self._edits_covered())
+        if event["revision"]:
+            current = self.current()
+            return (current is not None and event["revision"] == current
+                    and (not edited_after or self._edits_covered()))
         return not edited_after
 
 
@@ -915,7 +976,7 @@ def verification_status(*, session_id: str | None, cwd: str | Path | None) -> di
     root = _root_for(facts, cwd)
     with _DB_LOCK, _transaction() as conn:
         state = conn.execute(
-            "SELECT last_event_id, last_edit_at, changed_paths_json"
+            "SELECT last_event_id, last_edit_at, changed_paths_json, uncovered_edit"
             " FROM verification_state WHERE session_id = ? AND root = ?",
             (sid, root),
         ).fetchone()
@@ -925,9 +986,10 @@ def verification_status(*, session_id: str | None, cwd: str | Path | None) -> di
         if state["last_event_id"] is not None:
             event = conn.execute("SELECT * FROM verification_events WHERE id = ?", (state["last_event_id"],)).fetchone()
         shared_rows = _workspace_verifies(conn, root=root)
-    changed_paths = _load_changed_paths(state["changed_paths_json"])
+    listed = _parse_changed_paths(state["changed_paths_json"])
+    changed_paths = listed or []
     # git runs outside the ledger lock: other sessions keep recording while this one hashes.
-    freshness = _Freshness(root, state["last_edit_at"], changed_paths)
+    freshness = _Freshness(root, state["last_edit_at"], None if state["uncovered_edit"] else listed)
     stale = event is not None and not freshness.fresh(event)
     if event is None or stale:
         shared = next((row for row in shared_rows if freshness.fresh(row)), None)

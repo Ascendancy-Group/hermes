@@ -623,6 +623,111 @@ def test_shared_workspace_verify_counts_only_at_the_same_revision(tmp_path, monk
     assert verification_status(session_id="s-edit", cwd=root)["status"] == "passed"
 
 
+def _git(root: Path, *args: str) -> None:
+    import subprocess
+
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "-c", "protocol.file.allow=always", *args], check=True, capture_output=True)
+
+
+def _status(root: Path) -> str:
+    return verification_status(session_id="s", cwd=root)["status"]
+
+
+def _passing_check(root: Path) -> None:
+    record_terminal_result(command="pytest", cwd=root, session_id="s", exit_code=0, output="1 passed")
+    assert _status(root) == "passed"
+
+
+def test_ignored_edit_outside_the_bounded_path_list_keeps_evidence_stale(tmp_path, monkeypatch):
+    """``changed_paths`` keeps 200 entries for display; an ignored edit pushed out of it must still
+    block same-revision reuse."""
+    root = _git_python_project(tmp_path, monkeypatch)
+    _passing_check(root)
+    (root / ".env").write_text("MODE=b\n")
+    mark_workspace_edited(session_id="s", cwd=root, paths=[str(root / ".env")])
+    # 200 identical-bytes rewrites that sort after ``.env``: the revision does not move.
+    mark_workspace_edited(session_id="s", cwd=root, paths=[str(root / f"zz{i:03}.py") for i in range(200)])
+    state = verification_status(session_id="s", cwd=root)
+    assert len(state["changed_paths"]) == 200 and str(root / ".env") not in state["changed_paths"]
+    assert state["status"] == "stale"
+
+    _passing_check(root)  # a new check covers everything again
+    mark_workspace_edited(session_id="s", cwd=root, paths=[str(root / "app.py")])
+    assert _status(root) == "passed"
+
+
+@pytest.mark.parametrize("how", ["no_paths", "unreadable_list"])
+def test_edit_whose_path_is_unknown_keeps_evidence_stale(tmp_path, monkeypatch, how):
+    root = _git_python_project(tmp_path, monkeypatch)
+    _passing_check(root)
+    (root / ".env").write_text("MODE=b\n")
+    if how == "no_paths":
+        mark_workspace_edited(session_id="s", cwd=root, paths=[str(root / "app.py")])
+        mark_workspace_edited(session_id="s", cwd=root, paths=None)
+    else:
+        mark_workspace_edited(session_id="s", cwd=root, paths=[str(root / ".env")])
+        with sqlite3.connect(tmp_path / ".hermes" / "verification_evidence.db") as conn:
+            conn.execute("UPDATE verification_state SET changed_paths_json = 'not json'")
+            conn.commit()
+        mark_workspace_edited(session_id="s", cwd=root, paths=[str(root / "app.py")])
+    assert _status(root) == "stale"
+
+
+def test_oversized_untracked_file_is_not_read_and_fails_closed(tmp_path, monkeypatch):
+    """The byte budget is checked before reading: a large artifact costs no memory, and a pass whose
+    content can no longer be identified is not reused."""
+    import tracemalloc
+
+    root = _git_python_project(tmp_path, monkeypatch)
+    _passing_check(root)
+    with open(root / "core.dump", "wb") as fh:  # sparse: no disk blocks
+        fh.truncate(40 * 1024 * 1024)
+    tracemalloc.start()
+    try:
+        status = _status(root)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * 1024 * 1024
+    assert status == "stale"
+
+
+def test_nested_repository_content_is_part_of_the_revision(tmp_path, monkeypatch):
+    """Bytes inside an already-dirty submodule or an embedded clone change the revision too."""
+    root = _git_python_project(tmp_path, monkeypatch)
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    (upstream / "lib.py").write_text("X = 1\n")
+    _git(upstream, "init", "-q")
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-qm", "c1")
+    _git(root, "submodule", "add", "-q", str(upstream), "sub")
+    _git(root, "commit", "-qm", "sub")
+    sub_lib = root / "sub" / "lib.py"
+    sub_lib.write_text("X = 2\n")  # dirty before the check
+    _passing_check(root)
+
+    sub_lib.write_text("X = 3\n")  # another terminal edits inside the dirty submodule
+    assert _status(root) == "stale"
+    sub_lib.write_text("X = 2\n")
+    assert _status(root) == "passed"
+
+    _git(root / "sub", "commit", "-qam", "c2")  # submodule HEAD differs from the recorded commit
+    _passing_check(root)
+    sub_lib.write_text("X = 4\n")
+    _git(root / "sub", "commit", "-qam", "c3")  # moves again: the superproject record is unchanged
+    assert _status(root) == "stale"
+
+    embedded = root / "vendor"
+    embedded.mkdir()
+    (embedded / "mod.py").write_text("Y = 1\n")
+    _git(embedded, "init", "-q")
+    _passing_check(root)
+    (embedded / "mod.py").write_text("Y = 2\n")
+    assert _status(root) == "stale"
+
+
 def test_recording_expires_old_edit_only_state(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     monkeypatch.setenv("HERMES_HOME", str(home))
