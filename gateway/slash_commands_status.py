@@ -78,6 +78,21 @@ def _transcript_estimate(history) -> tuple[int, int]:
     return estimate_messages_tokens_rough(msgs), len(msgs)
 
 
+def _stored_occupancy(store, session_id: str, history: list) -> int:
+    """Context size of a session whose agent is gone or has made no call: the provider count on its row while
+    that still prices *history* (hygiene's fallback too), else the estimate over the frozen system prompt, tools
+    and the whole transcript that the Desktop meter shows (after an undo or a compress); 0 before a first turn."""
+    from agent.compaction.context_accounting import persisted_anchor_tokens
+    if counted := persisted_anchor_tokens(store, session_id, history, persistence=store):
+        return counted
+    row = store.sessions.get(session_id)
+    if row is None or not row.system_prompt:
+        return 0
+    from agent.compaction.context_breakdown import stored_context_breakdown
+    from agent.tool_snapshot import pinned_tool_defs
+    return stored_context_breakdown(row.system_prompt, pinned_tool_defs(row.tool_pin), history)["estimated_total"]
+
+
 def _lookup_failure_reply(result) -> str | None:
     """The one /billing verdict for a billing lookup (credits view or subscription state): an outage →
     retry, a refused/missing credential → sign in again, else None (render the result). ``None`` is a
@@ -539,7 +554,7 @@ class GatewayStatusCommandsMixin:
 
         Gauge, auto-compression threshold/headroom, compression count + last savings, and cumulative
         throughput (labelled as throughput, NOT context size). Resolution: running agent -> cached
-        agent -> SessionStore/SessionDB metadata -> stored usage anchor -> transcript estimate.
+        agent -> SessionStore/SessionDB metadata -> ``_stored_occupancy`` -> transcript estimate.
         ``all`` adds listings.
         """
         source = event.source
@@ -561,7 +576,7 @@ class GatewayStatusCommandsMixin:
                 return history_unreadable()
             if used <= 0:
                 used = await self._stored_context_tokens(session_entry.session_id, history)
-                mark = "~"  # messages after the stored count are estimated
+                mark = "~"  # an estimate, at least for what followed the stored count
         # Gauge path: preserve the provenance of the selected occupancy figure.
         if used > 0 and context_length > 0:
             pct = _pct(used, context_length)
@@ -594,12 +609,11 @@ class GatewayStatusCommandsMixin:
         ])
 
     async def _stored_context_tokens(self, session_id: str, history: list | None) -> int:
-        """The provider count stored on the session row, for a session whose agent is gone or has made no
-        call (hygiene's fallback too); 0 when there is none or *history* no longer holds the messages it priced."""
-        from agent.compaction.usage_anchor import persisted_anchor_tokens
+        """``_stored_occupancy`` off the loop; 0 when there is nothing to measure or it cannot be read."""
         store = getattr(self, "persistence", None)
-        return await _quiet(lambda: asyncio.to_thread(
-            persisted_anchor_tokens, store, session_id, history, persistence=store)) or 0
+        if store is None or not history:
+            return 0
+        return await _quiet(lambda: asyncio.to_thread(_stored_occupancy, store, session_id, history)) or 0
 
     async def _resolve_context_figures(self, agent, ctx, session_entry, source):
         """``(used, context_length, model_name, window_suffix)`` for /context: used = compressor -> SessionStore;
