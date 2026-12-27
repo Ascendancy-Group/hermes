@@ -416,7 +416,11 @@ def get_external_skills_dirs() -> list[Path]:
     local_skills = get_skills_dir().resolve()
     result: list[Path] = []
     for entry in _config_str_list(skills_cfg.get("external_dirs")):
-        p = _home_relative(_expand_path(entry)).resolve()
+        try:
+            p = _home_relative(_expand_path(entry)).resolve()
+        except OSError:  # e.g. WinError 448: a link this process may not follow
+            logger.debug("Skipping unreadable external skills dir %s", entry, exc_info=True)
+            continue
         if p == local_skills or p in result:
             continue
         if p.is_dir():
