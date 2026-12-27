@@ -47,7 +47,7 @@ from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_
 from hermes_cli.config_issues import ConfigIssue, _issue
 from hermes_cli.config_env_refs import (
     _ENV_REF_RE, _env_ref_lookup, _env_ref_var_name, _expand_env_vars, env_snapshot_current, one_override_scope_per_read,
-    _preserve_env_ref_list, process_env_key,
+    _preserve_env_ref_list, process_env_key, with_legacy_fallback_rows,
 )
 from hermes_cli.config_credential_values import (
     _check_non_ascii_credential, normalize_env_value_for_write, refuse_redacted_config_credentials)
@@ -2044,7 +2044,8 @@ def save_config(
             canonical_raw = _canonicalize_config(_raw_for_paths) if _raw_for_paths else {}
             if _raw_for_paths:
                 normalized = _preserve_env_ref_templates(
-                    normalized, canonical_raw, _LAST_EXPANDED_CONFIG_BY_PATH.get(str(config_path)))
+                    normalized, with_legacy_fallback_rows(canonical_raw, normalized),
+                    _LAST_EXPANDED_CONFIG_BY_PATH.get(str(config_path)))
 
             if strip_defaults:
                 effective_preserve_keys = _explicit_config_paths(_raw_for_paths) | set(preserve_keys or ())
