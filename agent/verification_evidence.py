@@ -40,6 +40,10 @@ _MAX_REVISION_DEPTH = 4
 # ``changed_paths`` is a display list bounded to this many entries; ``uncovered_edit`` records
 # that an edit's path is not in it, so the list never has to prove its own completeness.
 _MAX_CHANGED_PATHS = 200
+# Stored as the revision of a pass whose workspace revision moved between the check's start and
+# its recording (the same command rewrote files after testing them): it never equals a current
+# revision, so the row is never fresh.
+_UNSTABLE_REVISION = "unstable"
 # Latest verify-command run per (session, root) whose own exit status the shell hid, with the
 # time it ran. Read by the stop nudge in this same process, so it stays in memory; bounded for
 # long-lived gateways.
@@ -115,6 +119,16 @@ _SCHEMA_DDL = (
 class _ShellSegment:
     tokens: list[str]
     following_operator: str | None = None
+
+
+@dataclass(frozen=True)
+class CheckBaseline:
+    """The workspace revision read just before a check started, so the pass can be pinned to the
+    content the check actually read. ``taken`` is False when the command was not expected to record
+    evidence and no revision was read."""
+
+    revision: Optional[str]
+    taken: bool = True
 
 
 @dataclass(frozen=True)
@@ -578,10 +592,10 @@ def _parse_changed_paths(raw: Any) -> Optional[list[str]]:
     return paths if isinstance(paths, list) and all(isinstance(p, str) for p in paths) else None
 
 
-def _status_record_paths(records: list[bytes]) -> list[tuple[bytes, bytes]]:
-    """``(record, worktree path)`` per ``git status --porcelain=v2 -z`` entry; a rename's
-    original path (its own NUL field) folds into the record so the identity covers it."""
-    out: list[tuple[bytes, bytes]] = []
+def _status_paths(records: list[bytes]) -> list[bytes]:
+    """Every path a ``git status --porcelain=v2 -z`` listing names: changed, unmerged and untracked
+    entries, plus a rename's original path (its own NUL field), which no longer holds that content."""
+    out: list[bytes] = []
     fields_before_path = {b"1": 8, b"2": 9, b"u": 10, b"?": 1}
     i = 0
     while i < len(records):
@@ -590,56 +604,57 @@ def _status_record_paths(records: list[bytes]) -> list[tuple[bytes, bytes]]:
         skip = fields_before_path.get(record[:1])
         if skip is None:
             continue
-        path = record.split(b" ", skip)[-1]
+        out.append(record.split(b" ", skip)[-1].rstrip(b"/"))
         if record[:1] == b"2" and i < len(records):
-            record += b"\0" + records[i]
+            out.append(records[i])
             i += 1
-        out.append((record, path))
     return out
 
 
-def _hash_worktree_path(digest: Any, path: Path, budget: list[int]) -> bool:
-    """Fold one path's current bytes (or link target, or absence) into ``digest``, charging
-    ``budget[0]``. False when the content cannot be identified: unreadable, or more bytes than the
-    budget left, decided from the open file's size before reading and enforced while reading in
-    bounded chunks (the file may grow)."""
+def _worktree_entry(path: Path, budget: list[int], algo: str) -> Optional[bytes]:
+    """``<mode> <blob id>`` for one path's current bytes (or link target), as ``git ls-files -s``
+    would list it once staged; ``b""`` when the path is absent; ``None`` when the content cannot be
+    identified: unreadable, changing while read, or more bytes than ``budget[0]`` has left (decided
+    from the open file's size before reading, enforced while reading in bounded chunks)."""
     try:
         if path.is_symlink():
-            digest.update(b"L" + os.fsencode(os.readlink(path)))
-            return True
+            target = os.fsencode(os.readlink(path))
+            return b"120000 " + hashlib.new(algo, b"blob %d\0" % len(target) + target).hexdigest().encode()
         try:
             # Non-blocking so a FIFO swapped in after ``git status`` cannot hang the open.
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
         except FileNotFoundError:
-            digest.update(b"-")
-            return True
+            return b""
         with os.fdopen(fd, "rb", buffering=0) as fh:
             info = os.fstat(fh.fileno())
             if not stat.S_ISREG(info.st_mode):
-                digest.update(b"-")
-                return True
+                return b"- other"
             if info.st_size > budget[0]:
-                return False
-            content, size = hashlib.sha256(), 0
-            while chunk := fh.read(min(_REVISION_READ_CHUNK, budget[0] - size + 1)):
+                return None
+            blob, size = hashlib.new(algo, b"blob %d\0" % info.st_size), 0
+            while chunk := fh.read(min(_REVISION_READ_CHUNK, info.st_size - size + 1)):
                 size += len(chunk)
-                if size > budget[0]:
-                    return False
-                content.update(chunk)
+                if size > info.st_size:
+                    return None
+                blob.update(chunk)
+            if size != info.st_size:
+                return None
     except OSError:
-        return False
+        return None
     budget[0] -= size
-    digest.update(b"F%d:" % size + content.digest())
-    return True
+    return (b"100755 " if info.st_mode & stat.S_IXUSR else b"100644 ") + blob.hexdigest().encode()
 
 
 def workspace_revision(root: str | Path) -> Optional[str]:
-    """Content identity of a git workspace: ``HEAD``'s tree plus the current bytes of every path git
-    reports as changed or untracked (ignored paths excluded), with submodules and embedded
-    repositories hashed the same way. Two equal revisions mean the tracked and untracked inputs a
-    check read are byte-identical. ``None`` when that cannot be established: outside git, when git
-    refuses or times out, when a changed file is unreadable, or when the changed bytes exceed the
-    bound."""
+    """Content identity of a git workspace: every path the index lists, with each path git reports
+    as changed (against the index or ``HEAD``) or untracked (ignored paths excluded, changed
+    submodules included) replaced by its current mode and the blob id of its current bytes, and
+    submodules and embedded repositories hashed the same way. It depends on what the files
+    contain, not on whether that content is staged or committed, so committing checked code keeps
+    the revision. Two equal revisions mean
+    the tracked and untracked inputs a check read are byte-identical. ``None`` when that cannot be
+    established: outside git, when git refuses or times out, when a changed file is unreadable,
+    or when the changed bytes exceed the bound."""
     revision = _workspace_digest(Path(root), [_MAX_REVISION_CONTENT_BYTES], depth=0)
     return None if revision is None else "git:" + revision
 
@@ -651,60 +666,112 @@ def _workspace_digest(root: Path, budget: list[int], *, depth: int) -> Optional[
     if guarded is None:
         return None
     git, env = guarded
-    base = [git, "-C", str(root)]
-    top = bounded_probe_run([*base, "rev-parse", "--show-toplevel"], timeout=_REVISION_TIMEOUT_S, env=env, text=False)
-    # The commit's tree, not the commit: a reworded or empty commit changes no bytes.
-    head = bounded_probe_run([*base, "rev-parse", "--verify", "--quiet", "HEAD^{tree}"],
-                             timeout=_REVISION_TIMEOUT_S, env=env, text=False)
-    status = bounded_probe_run([*base, "status", "--porcelain=v2", "-z", "--untracked-files=all"],
-                               timeout=_REVISION_TIMEOUT_S, env=env, text=False)
-    # ``rev-parse --quiet`` exits 1 on an unborn HEAD (fresh ``git init``): still a revision.
-    if (top is None or head is None or status is None or top.returncode != 0
-            or head.returncode not in (0, 1) or status.returncode != 0):
+    # No optional locks: a status read must not take the user's index.lock to refresh stat data.
+    base = [git, "--no-optional-locks", "-C", str(root)]
+
+    def run(*args: str):
+        return bounded_probe_run([*base, *args], timeout=_REVISION_TIMEOUT_S, env=env, text=False)
+
+    top = run("rev-parse", "--show-toplevel", "--show-object-format")
+    # The index lists every tracked path; status names each path whose worktree bytes differ from
+    # it or from HEAD, and each of those is replaced by its current bytes below. Submodule ignore
+    # settings would hide a changed submodule from the status listing.
+    index = run("ls-files", "-s", "-z")
+    status = run("status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none")
+    if (top is None or index is None or status is None or top.returncode != 0
+            or index.returncode != 0 or status.returncode != 0):
         return None
-    toplevel = Path(os.fsdecode(top.stdout.rstrip(b"\n")))  # porcelain paths are relative to it
-    if depth and toplevel.resolve() != root.resolve():
-        return None  # a nested path that is not its own repository's top level
-    digest = hashlib.sha256(b"head:" + head.stdout.strip() + b"\0")
-    for record, rel in _status_record_paths([r for r in status.stdout.split(b"\0") if r]):
-        digest.update(b"rec:" + record + b"\0")
+    toplevel_raw, _, algo_raw = top.stdout.rstrip(b"\n").rpartition(b"\n")
+    toplevel = Path(os.fsdecode(toplevel_raw))  # porcelain and ls-files paths are relative to it
+    algo = algo_raw.decode("ascii", "replace")
+    if algo not in ("sha1", "sha256") or (depth and toplevel.resolve() != root.resolve()):
+        return None  # an unknown object format, or a nested path that is not its own top level
+    entries: dict[bytes, bytes] = {}
+    for line in index.stdout.split(b"\0"):
+        meta, _, rel = line.partition(b"\t")
+        if rel:
+            entries[rel] = meta[:-2]  # ``<mode> <blob id> <stage>``: drop the stage digit
+    for rel in _status_paths([r for r in status.stdout.split(b"\0") if r]):
         path = toplevel / os.fsdecode(rel)
         if path.is_dir() and not path.is_symlink():
-            # A submodule or embedded clone: git reports only its directory, so hash its own
-            # HEAD tree and changed bytes instead of trusting the superproject's flags.
+            # A submodule or embedded clone: hash its own content instead of trusting the
+            # superproject's record of it.
             nested = _workspace_digest(path, budget, depth=depth + 1) if depth < _MAX_REVISION_DEPTH else None
             if nested is None:
                 return None
-            digest.update(b"D" + nested.encode())
-        elif not _hash_worktree_path(digest, path, budget):
+            entries[rel] = b"D " + nested.encode()
+            continue
+        entry = _worktree_entry(path, budget, algo)
+        if entry is None:
             return None
-    return digest.hexdigest()
+        if entry:
+            entries[rel] = entry
+        else:
+            entries.pop(rel, None)
+    return hashlib.sha256(b"content-v1\0" + b"".join(
+        rel + b"\0" + entries[rel] + b"\0" for rel in sorted(entries))).hexdigest()
 
 
 def _revision_covers_paths(root: str, paths: Optional[list[str]]) -> bool:
-    """Whether every recorded edit is part of what :func:`workspace_revision` hashes: under
-    ``root`` and not git-ignored (an edited ``.env`` or ignored config is an input the
-    revision cannot see, so it must keep evidence stale). ``paths`` is ``None`` when the edits
-    are not all known (an edit without a path, a list truncated or unreadable); an empty list
-    for a recorded edit is equally unknown. Either keeps the evidence stale."""
-    from hermes_cli._subprocess_compat import bounded_probe_run, workspace_git
-
+    """Whether every recorded edit is part of what :func:`workspace_revision` hashes. ``paths`` is
+    ``None`` when the edits are not all known (an edit without a path, a list truncated or
+    unreadable); an empty list for a recorded edit is equally unknown. Either keeps the evidence
+    stale, as does any path outside ``root`` or under a ``.git`` directory, and any path git would
+    not report as changed in the repository that owns it (:func:`_git_reports_changes`)."""
     if not paths:
         return False
-    rels: list[str] = []
+    base = Path(root).resolve()
+    rels: list[Path] = []
     for raw in paths:
         try:
-            rel = Path(str(raw)).resolve().relative_to(Path(root).resolve())
+            rel = Path(str(raw)).resolve().relative_to(base)
         except (OSError, ValueError):
             return False
-        rels.append(str(rel))
-    guarded = workspace_git(root)
+        if not rel.parts or any(part.casefold() == ".git" for part in rel.parts):
+            return False
+        rels.append(rel)
+    return _covered_in(base, rels, depth=0)
+
+
+def _covered_in(repo: Path, rels: list[Path], *, depth: int) -> bool:
+    """:func:`_revision_covers_paths` for paths relative to ``repo``: each path is judged by the
+    repository that owns it. A nested repository's directory must itself be visible to its parent
+    and its files are asked of the nested repository, at most :data:`_MAX_REVISION_DEPTH` deep."""
+    own: list[Path] = []
+    nested: dict[Path, list[Path]] = {}
+    for rel in rels:
+        cut = next((i for i in range(1, len(rel.parts)) if os.path.lexists(repo.joinpath(*rel.parts[:i], ".git"))), None)
+        if cut is None:
+            own.append(rel)
+        else:
+            nested.setdefault(Path(*rel.parts[:cut]), []).append(Path(*rel.parts[cut:]))
+    if nested and depth >= _MAX_REVISION_DEPTH:
+        return False
+    if not _git_reports_changes(repo, [*own, *nested]):
+        return False
+    return all(_covered_in(repo / sub, sub_rels, depth=depth + 1) for sub, sub_rels in nested.items())
+
+
+def _git_reports_changes(repo: Path, rels: list[Path]) -> bool:
+    """Whether ``git status`` in ``repo`` would report a change to each of ``rels``: not ignored,
+    and not an index entry flagged skip-worktree or assume-unchanged (status omits both). A git
+    refusal or error counts as not reported."""
+    from hermes_cli._subprocess_compat import bounded_probe_run, workspace_git
+
+    guarded = workspace_git(repo)
     if guarded is None:
         return False
     git, env = guarded
-    proc = bounded_probe_run([git, "-C", str(root), "check-ignore", "--", *rels],
-                             timeout=_REVISION_TIMEOUT_S, env=env)
-    return proc is not None and proc.returncode == 1  # 1 = none of them is ignored
+    base = [git, "--no-optional-locks", "-C", str(repo)]
+    names = [str(rel) for rel in rels]
+    ignored = bounded_probe_run([*base, "check-ignore", "--", *names], timeout=_REVISION_TIMEOUT_S, env=env)
+    if ignored is None or ignored.returncode != 1:  # 1 = none of them is ignored
+        return False
+    index = bounded_probe_run([*base, "--literal-pathspecs", "ls-files", "-v", "-z", "--", *names],
+                              timeout=_REVISION_TIMEOUT_S, env=env, text=False)
+    # ``H`` is an ordinary entry; ``S`` is skip-worktree and a lowercase tag is assume-unchanged.
+    return (index is not None and index.returncode == 0
+            and all(entry.startswith(b"H ") for entry in index.stdout.split(b"\0") if entry))
 
 
 def classify_verification_command(
@@ -754,11 +821,30 @@ def _classify_in_workspace(
     )
 
 
+def terminal_check_baseline(*, command: str, cwd: str | Path | None) -> Optional[CheckBaseline]:
+    """Read before a foreground command runs: the workspace revision when the command may record
+    verification evidence (any detected verify command, attributed or not, or an ad-hoc script),
+    for :func:`record_terminal_result`. ``None`` when the ledger is off or ``cwd`` is no workspace."""
+    if not _ledger_enabled() or not command or not isinstance(command, str):
+        return None
+    facts = _project_facts(cwd)
+    if not facts:
+        return None
+    verify_commands = list(facts.get("verifyCommands") or [])
+    if (_find_canonical_match(command, verify_commands, 0, attributed=False) is None
+            and (verify_commands or _find_ad_hoc_match(command, facts.get("root"), 0) is None)):
+        return CheckBaseline(None, taken=False)
+    return CheckBaseline(workspace_revision(_root_for(facts, cwd)))
+
+
 def record_terminal_result(
     *, command: str, cwd: str | Path | None, session_id: str | None, exit_code: int, output: str = "",
-    pipeline_status: Optional[list[int]] = None,
+    pipeline_status: Optional[list[int]] = None, baseline: Optional[CheckBaseline] = None,
 ) -> Optional[dict[str, Any]]:
     """Record a foreground terminal result when it is verification evidence.
+
+    ``baseline`` is :func:`terminal_check_baseline`, read before the command ran (see
+    :func:`_insert_evidence`).
 
     A run of a detected verify command whose own status the shell hid (``pytest || true``,
     a pipe on a backend without ``PIPESTATUS``) is remembered so the stop nudge can say why
@@ -775,7 +861,7 @@ def record_terminal_result(
         pipeline_status=pipeline_status,
     )
     if evidence is not None:
-        return _insert_evidence(evidence)
+        return _insert_evidence(evidence, baseline)
     verify_commands = list(facts.get("verifyCommands") or [])
     if _find_canonical_match(command, verify_commands, int(exit_code), attributed=False):
         _UNATTRIBUTED_RUNS.pop(key, None)
@@ -798,15 +884,27 @@ def last_unattributed_run(
     return run[0]
 
 
+def _verify_root(root: str | Path) -> str:
+    return str((_project_facts(root) or {}).get("root") or Path(root).resolve())
+
+
+def verify_check_baseline(*, root: str | Path) -> Optional[CheckBaseline]:
+    """Read before a ``hermes verify`` run starts, for :func:`record_verify_run`."""
+    if not _ledger_enabled():
+        return None
+    return CheckBaseline(workspace_revision(_verify_root(root)))
+
+
 def record_verify_run(
     *, root: str | Path, session_id: str | None = None, ok: bool, command: str = "hermes verify",
-    scope: str = "full", output: str = "",
+    scope: str = "full", output: str = "", baseline: Optional[CheckBaseline] = None,
 ) -> Optional[dict[str, Any]]:
     """Record a completed ``hermes verify`` run as verification evidence.
 
     A pass marks the workspace ``passed`` for the verify-on-stop guard like a
     canonical test command would. ``root`` is re-resolved through project facts
-    so it matches what :func:`verification_status` derives later.
+    so it matches what :func:`verification_status` derives later. ``baseline`` is
+    :func:`verify_check_baseline`, read before the run started.
     """
     if not _ledger_enabled():
         return None
@@ -815,17 +913,30 @@ def record_verify_run(
         command=command, canonical_command="hermes verify", kind="verify",
         scope=scope if scope in {"full", "targeted"} else "full",
         status="passed" if ok else "failed", exit_code=0 if ok else 1, cwd=resolved,
-        root=str((_project_facts(root) or {}).get("root") or resolved),
+        root=_verify_root(root),
         session_id=str(session_id or "default"), output_summary=_summarize_output(output),
-    ))
+    ), baseline)
 
 
-def _insert_evidence(evidence: VerificationEvidence) -> dict[str, Any]:
-    """Insert a classified evidence row and repoint the workspace state."""
+def _insert_evidence(evidence: VerificationEvidence, baseline: Optional[CheckBaseline] = None) -> dict[str, Any]:
+    """Insert a classified evidence row and repoint the workspace state.
+
+    With a ``baseline`` the row's revision vouches only for content the check read: a pass whose
+    revision moved between start and recording (the command rewrote files after testing them, or
+    something else did meanwhile) is stored with :data:`_UNSTABLE_REVISION`, never fresh, and
+    neither clears this session's pending edits nor counts for other sessions. Without a revision
+    read at the start (``taken`` False) a pass keeps the edit-time rule. ``None`` (callers that
+    read no baseline) keeps the revision read at recording."""
     e = evidence
-    # The content the check ran against, read before the timestamp so an edit landing while git
-    # hashes can only make this row look older than it is, never fresher.
+    # Read before the timestamp so an edit landing while git hashes can only make this row look
+    # older than it is, never fresher.
     revision = workspace_revision(e.root)
+    unstable = False
+    if baseline is not None and e.status == "passed":
+        if not baseline.taken:
+            revision = None
+        elif baseline.revision != revision:
+            revision, unstable = _UNSTABLE_REVISION, True
     created_at = _utc_now()
     _UNATTRIBUTED_RUNS.pop((e.session_id, e.root), None)
     with _DB_LOCK, _transaction() as conn:
@@ -840,20 +951,16 @@ def _insert_evidence(evidence: VerificationEvidence) -> dict[str, Any]:
         if cur.lastrowid is None:
             raise RuntimeError("verification event insert did not return an id")
         event_id = int(cur.lastrowid)
+        # An unstable pass only repoints the state: the edits it cannot vouch for stay pending.
+        reset = "" if unstable else ", last_edit_at = NULL, changed_paths_json = '[]', uncovered_edit = 0"
         conn.execute(
-            "INSERT INTO verification_state("
-            " session_id, root, last_event_id, last_edit_at, changed_paths_json, uncovered_edit"
-            ") VALUES (?, ?, ?, NULL, '[]', 0)"
-            " ON CONFLICT(session_id, root) DO UPDATE SET"
-            " last_event_id = excluded.last_event_id,"
-            " last_edit_at = NULL,"
-            " changed_paths_json = '[]',"
-            " uncovered_edit = 0",
+            "INSERT INTO verification_state(session_id, root, last_event_id) VALUES (?, ?, ?)"
+            " ON CONFLICT(session_id, root) DO UPDATE SET last_event_id = excluded.last_event_id" + reset,
             (e.session_id, e.root, event_id),
         )
         # A full passing ``hermes verify`` proves the workspace. Partial or
         # failed runs must not wipe another session's edit record (#103650).
-        if e.kind == "verify" and e.status == "passed" and e.scope == "full":
+        if e.kind == "verify" and e.status == "passed" and e.scope == "full" and not unstable:
             conn.execute(
                 "UPDATE verification_state"
                 " SET last_event_id = ?, last_edit_at = NULL, changed_paths_json = '[]', uncovered_edit = 0"

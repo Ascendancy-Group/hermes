@@ -95,8 +95,10 @@ class Ctx:
         (self.root / rel).write_text(text)
 
     def git(self, *args: str) -> None:
+        # Fixtures ignore the developer's git config (signing, hooks, excludes, autocrlf).
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
         subprocess.run(["git", "-C", str(self.root), "-c", "user.name=bench", "-c", "user.email=bench@example.invalid",
-                        *args], check=True, capture_output=True, timeout=60)
+                        *args], check=True, capture_output=True, env=env, timeout=60)
 
 
 def run_check(root: Path) -> tuple[int, str]:

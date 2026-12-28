@@ -1,4 +1,5 @@
 import json
+import shutil
 import sqlite3
 import tempfile
 from datetime import datetime, timedelta, timezone, UTC
@@ -11,7 +12,9 @@ from agent.verification_evidence import (
     mark_workspace_edited,
     record_terminal_result,
     record_verify_run,
+    terminal_check_baseline,
     verification_status,
+    verify_check_baseline,
 )
 
 @pytest.fixture(autouse=True)
@@ -726,6 +729,156 @@ def test_nested_repository_content_is_part_of_the_revision(tmp_path, monkeypatch
     _passing_check(root)
     (embedded / "mod.py").write_text("Y = 2\n")
     assert _status(root) == "stale"
+
+
+def _tool_write(root: Path, path: Path, text: str) -> None:
+    path.write_text(text)
+    mark_workspace_edited(session_id="s", cwd=root, paths=[str(path)])
+
+
+def test_staging_committing_and_moving_checked_content_keep_the_pass(tmp_path, monkeypatch):
+    """The revision follows what the files contain, not whether it is staged or committed: edit,
+    test, commit, stop must not ask for a second run."""
+    root = _git_python_project(tmp_path, monkeypatch)
+    app = root / "app.py"
+    _tool_write(root, app, "VALUE = 2\n")
+    (root / "test_new.py").write_text("def test_x(): pass\n")
+    _passing_check(root)
+    _git(root, "add", "app.py")
+    assert _status(root) == "passed"
+    _git(root, "add", "test_new.py")
+    _git(root, "commit", "-qm", "checked")
+    assert _status(root) == "passed"
+    _git(root, "mv", "test_new.py", "test_moved.py")
+    _passing_check(root)
+    _git(root, "commit", "-qm", "moved")
+    assert _status(root) == "passed"
+    _git(root, "rm", "-q", "test_moved.py")
+    _passing_check(root)
+    _git(root, "commit", "-qm", "removed")
+    assert _status(root) == "passed"
+    _tool_write(root, app, "VALUE = 3\n")
+    _passing_check(root)
+    _git(root, "stash", "-q")
+    assert _status(root) == "stale"  # the stash really changed the bytes
+    _git(root, "stash", "pop", "-q")
+    assert _status(root) == "passed"
+    _git(root, "commit", "-qam", "three")
+    app.write_text("VALUE = 4\n")  # and an edit after the commit still counts
+    assert _status(root) == "stale"
+
+
+def test_command_that_rewrites_files_after_testing_records_no_reusable_pass(tmp_path, monkeypatch):
+    """``tests && formatter``: the revision read at recording describes code the tests never saw.
+    A revision that moved since the check started keeps the workspace stale, leaves pending edits
+    in place and is not shared with other sessions."""
+    root = _git_python_project(tmp_path, monkeypatch)
+    app = root / "app.py"
+    command = "pytest && sed -i s/1/2/ app.py"
+    _tool_write(root, root / "test_a.py", "def test_a(): pass\n")
+
+    baseline = terminal_check_baseline(command=command, cwd=root)
+    assert baseline is not None and baseline.taken and baseline.revision
+    app.write_text("VALUE = 2\n")  # the command's own second half
+    event = record_terminal_result(command=command, cwd=root, session_id="s", exit_code=0,
+                                   output="1 passed", baseline=baseline)
+    assert event["status"] == "passed" and event["revision"] == "unstable"
+    state = verification_status(session_id="s", cwd=root)
+    assert state["status"] == "stale" and state["changed_paths"] == [str(root / "test_a.py")]
+    _tool_write(root, app, "VALUE = 2\n")  # a later identical-bytes edit cannot revive it
+    assert _status(root) == "stale"
+
+    # Control: the same command with nothing rewritten is pinned and reused.
+    baseline = terminal_check_baseline(command=command, cwd=root)
+    record_terminal_result(command=command, cwd=root, session_id="s", exit_code=0, output="ok", baseline=baseline)
+    assert _status(root) == "passed"
+    # A command that records no evidence reads no revision; a pass it somehow records keeps
+    # main's edit-time rule.
+    assert terminal_check_baseline(command="echo hi", cwd=root).taken is False
+
+    # ``hermes verify`` from another session: rewritten during the run, so not shared.
+    mark_workspace_edited(session_id="s", cwd=root, paths=[str(app)])
+    baseline = verify_check_baseline(root=root)
+    app.write_text("VALUE = 5\n")
+    record_verify_run(root=root, session_id="other", ok=True, baseline=baseline)
+    assert verification_status(session_id="other", cwd=root)["status"] == "stale"
+    assert _status(root) == "stale"
+    app.write_text("VALUE = 2\n")
+    assert _status(root) == "passed"  # this session's own pass again, not the unstable one
+
+
+@pytest.mark.parametrize("hide", ["skip-worktree", "assume-unchanged", "git-dir"])
+def test_edit_that_git_status_hides_keeps_evidence_stale(tmp_path, monkeypatch, hide):
+    """``git status`` omits skip-worktree and assume-unchanged entries and never lists ``.git``:
+    their bytes are not in the revision, so an edit to them cannot be vouched for."""
+    root = _git_python_project(tmp_path, monkeypatch)
+    _passing_check(root)
+    if hide == "git-dir":
+        target = root / ".git" / "info" / "exclude"
+    else:
+        target = root / "app.py"
+        _git(root, "update-index", f"--{hide}", "app.py")
+    _tool_write(root, target, "VALUE = 2\n")
+    assert _status(root) == "stale"
+
+    if hide != "git-dir":
+        _git(root, "update-index", f"--no-{hide}", "app.py")
+    (root / "app.py").write_text("VALUE = 1\n")
+    _passing_check(root)
+    _tool_write(root, root / "app.py", "VALUE = 1\n")  # control: an ordinary identical rewrite
+    assert _status(root) == "passed"
+
+
+def test_edit_coverage_is_judged_by_the_repository_that_owns_the_path(tmp_path, monkeypatch):
+    """A file excluded inside an embedded clone is invisible to its revision even though the parent
+    does not ignore it; a submodule file edited and reverted is identical bytes."""
+    root = _git_python_project(tmp_path, monkeypatch)
+    embedded = root / "vendor"
+    embedded.mkdir()
+    (embedded / "mod.py").write_text("Y = 1\n")
+    _git(embedded, "init", "-q")
+    (embedded / ".git" / "info").mkdir(exist_ok=True)
+    (embedded / ".git" / "info" / "exclude").write_text("local.py\n")
+    (embedded / "local.py").write_text("Z = 1\n")
+    _passing_check(root)
+    _tool_write(root, embedded / "mod.py", "Y = 1\n")  # visible in the clone: identical bytes
+    assert _status(root) == "passed"
+    _tool_write(root, embedded / "local.py", "Z = 2\n")
+    assert _status(root) == "stale"
+
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    (upstream / "lib.py").write_text("X = 1\n")
+    _git(upstream, "init", "-q")
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-qm", "c1")
+    _git(root, "submodule", "add", "-q", str(upstream), "sub")
+    _git(root, "commit", "-qm", "sub")
+    shutil.rmtree(embedded)
+    _passing_check(root)
+    _tool_write(root, root / "sub" / "lib.py", "X = 2\n")
+    assert _status(root) == "stale"
+    _tool_write(root, root / "sub" / "lib.py", "X = 1\n")
+    assert _status(root) == "passed"
+
+
+def test_submodule_ignore_settings_cannot_hide_a_changed_submodule(tmp_path, monkeypatch):
+    root = _git_python_project(tmp_path, monkeypatch)
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    (upstream / "lib.py").write_text("X = 1\n")
+    _git(upstream, "init", "-q")
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-qm", "c1")
+    _git(root, "submodule", "add", "-q", str(upstream), "sub")
+    _git(root, "config", "-f", ".gitmodules", "submodule.sub.ignore", "all")
+    _git(root, "config", "diff.ignoreSubmodules", "all")
+    _git(root, "commit", "-qam", "sub")
+    _passing_check(root)
+    (root / "sub" / "lib.py").write_text("X = 2\n")  # a terminal edit inside the submodule
+    assert _status(root) == "stale"
+    (root / "sub" / "lib.py").write_text("X = 1\n")
+    assert _status(root) == "passed"
 
 
 def test_recording_expires_old_edit_only_state(tmp_path, monkeypatch):
