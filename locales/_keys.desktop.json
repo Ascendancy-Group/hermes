@@ -4509,6 +4509,8 @@
     "redesign.routines.templateHint",
     "redesign.routines.templatesFailed",
     "redesign.routines.undoFailed",
+    "redesign.settingDirective.locked",
+    "redesign.settingDirective.openInSettings",
     "redesign.settingsHome.agentSettingsLink",
     "redesign.settingsHome.banner.agentSettings",
     "redesign.settingsHome.banner.body",
