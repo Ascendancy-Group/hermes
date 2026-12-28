@@ -535,6 +535,11 @@ def is_safe_url(url: str) -> bool:
     name), unexpected exceptions and URLs whose authority other clients could parse differently
     (userinfo included). ``allow_private_urls`` skips private-IP blocking, but cloud metadata
     endpoints remain blocked regardless."""
+    return _passes_url_policy(url, unresolved_ok=_proxy_is_configured())
+
+
+def _passes_url_policy(url: str, *, unresolved_ok: bool) -> bool:
+    """:func:`is_safe_url`, with the caller deciding whether a name that does not resolve here passes."""
     try:
         scheme = (urlparse(url).scheme or "").strip().lower()
         if scheme not in _HTTP_SCHEMES:
@@ -563,9 +568,9 @@ def is_safe_url(url: str) -> bool:
             # configured, delegate resolution to it (metadata hostnames were already
             # rejected above). Literal IPs need no DNS, so a failure on one is not a
             # proxy symptom — keep them fail-closed.
-            if _parse_ip(hostname) is None and _proxy_is_configured():
+            if _parse_ip(hostname) is None and unresolved_ok:
                 logger.debug(
-                    "DNS resolution failed for %s — proxy configured, allowing through for proxy-side resolution",
+                    "DNS resolution failed for %s — allowing through for proxy-side resolution or the connect-time check",
                     hostname)
                 return True
             logger.warning("Blocked request — DNS resolution failed for: %s", hostname)
@@ -583,6 +588,7 @@ def is_safe_url(url: str) -> bool:
         elif allow_private_ip:
             logger.debug("Allowing trusted hostname despite private/internal resolution: %s", hostname)
         return True
+    # health: allow BLE001 -- fails closed on purpose: a URL whose check raises is refused
     except Exception as exc:
         # Fail closed: parsing edge cases must not become SSRF bypass vectors.
         logger.warning("Blocked request — URL safety check error for %s: %s", url, exc)
@@ -791,15 +797,22 @@ def _blocked_redirect_error(url: str) -> SSRFConnectionBlocked:
     return SSRFConnectionBlocked(f"Blocked redirect: {_url_hostname(url) or '<unparseable>'} failed the URL safety check")
 
 
+def _redirect_hop_allowed(url: str) -> bool:
+    """:func:`is_safe_url` for a redirect hop, except that a name that does not resolve here passes.
+    httpx may send the hop through a proxy no ``*_PROXY`` variable names (system proxy, ``proxy=``,
+    ``mounts=``), which resolves the name itself; a direct connection is refused at connect."""
+    return _passes_url_policy(url, unresolved_ok=True)
+
+
 def _check_redirect_hop(request: Any) -> None:
     url = _redirect_hop_url(request)
-    if url and not is_safe_url(url):
+    if url and not _redirect_hop_allowed(url):
         raise _blocked_redirect_error(url)
 
 
 async def _async_check_redirect_hop(request: Any) -> None:
     url = _redirect_hop_url(request)
-    if url and not await async_is_safe_url(url):
+    if url and not await asyncio.to_thread(_redirect_hop_allowed, url):
         raise _blocked_redirect_error(url)
 
 
@@ -823,7 +836,8 @@ def create_ssrf_safe_async_client(**kwargs: Any) -> Any:
     resolved, validated, and dialed by IP while the hostname is preserved for Host, SNI, and
     certificate verification. Proxied requests delegate resolution to the proxy. Every redirect
     the client follows is also checked with :func:`is_safe_url` before it is sent, proxied or
-    not. Sends ``DEFAULT_USER_AGENT`` unless the caller sets a ``User-Agent``."""
+    not; a name that does not resolve here is left to the proxy or the connect-time check. Sends
+    ``DEFAULT_USER_AGENT`` unless the caller sets a ``User-Agent``."""
     import httpx
     client = httpx.AsyncClient(**_with_redirect_check(
         _with_default_user_agent(kwargs), _async_note_redirect, _async_check_redirect_hop))
