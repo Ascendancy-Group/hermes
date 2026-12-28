@@ -7,6 +7,7 @@ from typing import Optional
 
 from agent.i18n import t
 from gateway.media_repair import repair_explicit_computer_use_media_paths
+from gateway.owner_privacy import withholds_saved_memory
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.session import SessionSource
 
@@ -104,6 +105,7 @@ class GatewayBackgroundMixin:
                     provider_data_collection=pr.get("data_collection"),
                     session_id=task_id,
                     platform=platform_key, side_agent=True,
+                    withhold_saved_memory=withholds_saved_memory(self, source),
                     **{k: getattr(source, k) for k in (
                         "user_id", "user_id_alt", "user_name", "chat_id", "chat_name", "chat_type", "thread_id",
                     )},
