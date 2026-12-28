@@ -1,0 +1,27 @@
+name: proof-batch
+on:
+  push:
+    branches: ['proof/plugin-batch-*']
+permissions:
+  contents: read
+jobs:
+  live:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with: { fetch-depth: 1, persist-credentials: false }
+      - name: Tree under test
+        shell: bash
+        env: { T: '${{ runner.temp }}' }
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://github.com/NousResearch/hermes-agent.git "$T/tree"
+          git -C "$T/tree" fetch -q origin eb110d1b45729375af6ae52c10c945f98d5db4be; git -C "$T/tree" checkout -q --detach eb110d1b45729375af6ae52c10c945f98d5db4be
+      - name: Live
+        shell: bash
+        run: P=$(command -v python3 || command -v python); PYTHONUTF8=1 $P -u .github/proof/drive_os.py
