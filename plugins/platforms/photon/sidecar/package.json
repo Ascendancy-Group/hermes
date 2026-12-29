@@ -24,6 +24,7 @@
     "@opentelemetry/otlp-exporter-base": "0.223.2",
     "@opentelemetry/exporter-trace-otlp-http": "0.223.2",
     "@opentelemetry/exporter-logs-otlp-http": "0.223.2",
-    "@opentelemetry/core": "2.12.1"
+    "@opentelemetry/core": "2.12.1",
+    "domutils@3": "^4.1.0"
   }
 }
